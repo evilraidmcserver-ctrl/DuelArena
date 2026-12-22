@@ -1,6 +1,7 @@
 package net.duelarena.duel;
 
 import net.duelarena.arena.Arena;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitTask;
@@ -21,6 +22,10 @@ public class Duel {
     private final Location returnLoc1;
     private final Location returnLoc2;
 
+    /** 決鬥開始前(強制 SURVIVAL 前)各自的遊戲模式,結束/傳回時還原。 */
+    private final GameMode originalMode1;
+    private final GameMode originalMode2;
+
     private DuelState state = DuelState.ACTIVE;
 
     private UUID winner;
@@ -37,6 +42,14 @@ public class Duel {
         this.player2 = p2.getUniqueId();
         this.returnLoc1 = returnLoc1;
         this.returnLoc2 = returnLoc2;
+        this.originalMode1 = p1.getGameMode();
+        this.originalMode2 = p2.getGameMode();
+    }
+
+    public GameMode getOriginalGameMode(UUID uuid) {
+        if (player1.equals(uuid)) return originalMode1;
+        if (player2.equals(uuid)) return originalMode2;
+        return null;
     }
 
     public Arena getArena() {

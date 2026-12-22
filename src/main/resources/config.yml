@@ -37,4 +37,8 @@ settings:
   # 有安裝 RaidPvP 時,還在新手保護中的玩家不能邀請/被邀請/接受決鬥。
   block-newbie-protected: true
 
+  # 有安裝 RaidPvP 時,戰鬥狀態中的玩家不能邀請/被邀請/接受決鬥(避免用決鬥傳送逃離戰鬥)。
+  # RaidPvP 未安裝或 API 不支援時自動略過此檢查。
+  block-in-combat: true
+
 # 場地資料已改存在 arenas.yml,請用 /duelarena 指令設定,不要手動編輯。

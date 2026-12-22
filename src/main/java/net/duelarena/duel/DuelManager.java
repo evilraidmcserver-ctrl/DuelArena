@@ -7,6 +7,8 @@ import net.duelarena.util.RaidPvPHook;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.EnderPearl;
@@ -17,8 +19,12 @@ import org.bukkit.potion.PotionEffect;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 public class DuelManager {
@@ -37,7 +43,53 @@ public class DuelManager {
 
     /** 離線/死亡後等待傳回原位置的玩家(uuid -> 序列化座標),會存檔,重開伺服器也不會遺失。 */
     private final Map<UUID, String> pendingReturns = new HashMap<>();
+    /** 待傳回玩家要還原的原遊戲模式(決鬥中被強制 SURVIVAL),與 pendingReturns 一起存檔。 */
+    private final Map<UUID, GameMode> pendingGameModes = new HashMap<>();
     private final File pendingFile;
+
+    /**
+     * 本插件自己發起的傳送(進場/傳回/拉回邊界內)中的玩家。
+     * DuelPlayerListener 的邊界檢查看到此標記就放行,其他來源(珍珠/指令/其他插件)
+     * 的傳送一律受邊界限制。傳送是同步事件,標記只在 teleport() 呼叫期間存在。
+     */
+    private final Set<UUID> internalTeleports = new HashSet<>();
+
+    /** 開始傳送失敗回滾用:resetForFight 前的狀態快照。 */
+    private record FightSnapshot(double health, double absorption, int foodLevel,
+                                 float saturation, float exhaustion, boolean allowFlight,
+                                 Collection<PotionEffect> effects) {
+        static FightSnapshot of(Player p) {
+            return new FightSnapshot(p.getHealth(), p.getAbsorptionAmount(), p.getFoodLevel(),
+                    p.getSaturation(), p.getExhaustion(), p.getAllowFlight(),
+                    new ArrayList<>(p.getActivePotionEffects()));
+        }
+
+        void restore(Player p, GameMode originalMode) {
+            if (originalMode != null) {
+                p.setGameMode(originalMode);
+            }
+            p.setAllowFlight(allowFlight
+                    || originalMode == GameMode.CREATIVE || originalMode == GameMode.SPECTATOR);
+            for (PotionEffect effect : p.getActivePotionEffects()) {
+                p.removePotionEffect(effect.getType());
+            }
+            for (PotionEffect effect : effects) {
+                p.addPotionEffect(effect);
+            }
+            double max = maxHealth(p);
+            p.setHealth(Math.max(0.0, Math.min(health, max)));
+            p.setAbsorptionAmount(absorption);
+            p.setFoodLevel(foodLevel);
+            p.setSaturation(saturation);
+            p.setExhaustion(exhaustion);
+        }
+    }
+
+    private static double maxHealth(Player p) {
+        AttributeInstance attr = p.getAttribute(Attribute.MAX_HEALTH);
+        double max = attr != null ? attr.getValue() : 20.0;
+        return max > 0 ? max : 20.0;
+    }
 
     public DuelManager(JavaPlugin plugin, MessageManager messages) {
         this.plugin = plugin;
@@ -53,18 +105,31 @@ public class DuelManager {
         if (!pendingFile.exists()) {
             return;
         }
-        ConfigurationSection sec = YamlConfiguration.loadConfiguration(pendingFile).getConfigurationSection("pending");
-        if (sec == null) {
-            return;
-        }
-        for (String key : sec.getKeys(false)) {
-            try {
-                String raw = sec.getString(key);
-                if (raw != null) {
-                    pendingReturns.put(UUID.fromString(key), raw);
+        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(pendingFile);
+        ConfigurationSection sec = yaml.getConfigurationSection("pending");
+        if (sec != null) {
+            for (String key : sec.getKeys(false)) {
+                try {
+                    String raw = sec.getString(key);
+                    if (raw != null) {
+                        pendingReturns.put(UUID.fromString(key), raw);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // 壞掉的紀錄直接略過
                 }
-            } catch (IllegalArgumentException ignored) {
-                // 壞掉的紀錄直接略過
+            }
+        }
+        ConfigurationSection modes = yaml.getConfigurationSection("gamemodes");
+        if (modes != null) {
+            for (String key : modes.getKeys(false)) {
+                try {
+                    String raw = modes.getString(key);
+                    if (raw != null) {
+                        pendingGameModes.put(UUID.fromString(key), GameMode.valueOf(raw));
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // 壞掉的紀錄直接略過
+                }
             }
         }
     }
@@ -73,6 +138,9 @@ public class DuelManager {
         YamlConfiguration yaml = new YamlConfiguration();
         for (Map.Entry<UUID, String> e : pendingReturns.entrySet()) {
             yaml.set("pending." + e.getKey(), e.getValue());
+        }
+        for (Map.Entry<UUID, GameMode> e : pendingGameModes.entrySet()) {
+            yaml.set("gamemodes." + e.getKey(), e.getValue().name());
         }
         try {
             plugin.getDataFolder().mkdirs();
@@ -83,11 +151,85 @@ public class DuelManager {
     }
 
     private void addPendingReturn(UUID uuid, Location loc) {
+        addPendingReturn(uuid, loc, null);
+    }
+
+    private void addPendingReturn(UUID uuid, Location loc, GameMode originalMode) {
         if (loc == null || loc.getWorld() == null) {
             return;
         }
         pendingReturns.put(uuid, LocationUtil.serialize(loc));
+        if (originalMode != null) {
+            pendingGameModes.put(uuid, originalMode);
+        }
         savePending();
+    }
+
+    /** 取出並移除待還原的原遊戲模式(沒有紀錄回傳 null)。 */
+    public GameMode consumePendingGameMode(UUID uuid) {
+        GameMode mode = pendingGameModes.remove(uuid);
+        if (mode != null) {
+            savePending();
+        }
+        return mode;
+    }
+
+    /** 重生後還原原遊戲模式(延後 1 tick,避免被重生流程覆寫)。 */
+    public void restorePendingGameModeLater(Player p) {
+        GameMode mode = consumePendingGameMode(p.getUniqueId());
+        if (mode == null) {
+            return;
+        }
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (p.isOnline() && !isInDuel(p.getUniqueId())) {
+                p.setGameMode(mode);
+            }
+        }, 1L);
+    }
+
+    /** 是否為本插件自己發起的傳送(邊界檢查放行用)。 */
+    public boolean isInternalTeleport(UUID uuid) {
+        return internalTeleports.contains(uuid);
+    }
+
+    /**
+     * 本插件發起的傳送,繞過自己的邊界檢查。回傳 teleport() 的結果,
+     * 呼叫端必須檢查 false 的情況(中止/回滾/保留 pending return)。
+     */
+    public boolean teleportInternal(Player p, Location loc) {
+        if (p == null || loc == null || loc.getWorld() == null) {
+            return false;
+        }
+        internalTeleports.add(p.getUniqueId());
+        try {
+            return p.teleport(loc);
+        } finally {
+            internalTeleports.remove(p.getUniqueId());
+        }
+    }
+
+    /**
+     * 把玩家傳回決鬥前位置並還原原遊戲模式。傳送失敗時保留 pending return
+     * (含原遊戲模式),下次上線/重生再傳,人不留在場地裡假裝已離開。
+     */
+    private boolean returnPlayer(Player p, Location back, GameMode originalMode) {
+        if (back == null) {
+            if (originalMode != null) {
+                p.setGameMode(originalMode);
+            }
+            return false;
+        }
+        if (teleportInternal(p, back)) {
+            if (originalMode != null) {
+                p.setGameMode(originalMode);
+            }
+            resyncSpeed(p);
+            return true;
+        }
+        plugin.getLogger().warning("傳回玩家 " + p.getName() + " 失敗,已保留 pending return。");
+        addPendingReturn(p.getUniqueId(), back, originalMode);
+        messages.send(p, "duel.return-failed-pending");
+        return false;
     }
 
     /** 取出並移除待傳回位置;若該世界目前沒載入則保留紀錄並回傳 null。 */
@@ -116,9 +258,19 @@ public class DuelManager {
             }
             Location loc = consumePendingReturn(p.getUniqueId());
             if (loc != null) {
-                p.teleport(loc);
-                resyncSpeed(p);
-                messages.send(p, "duel.returned-after-relog");
+                if (teleportInternal(p, loc)) {
+                    GameMode mode = consumePendingGameMode(p.getUniqueId());
+                    if (mode != null && !isInDuel(p.getUniqueId())) {
+                        p.setGameMode(mode);
+                    }
+                    resyncSpeed(p);
+                    messages.send(p, "duel.returned-after-relog");
+                } else {
+                    // 傳送失敗:把紀錄放回去(含原遊戲模式),下次上線/重生再試
+                    plugin.getLogger().warning("上線傳回玩家 " + p.getName() + " 失敗,保留 pending return。");
+                    addPendingReturn(p.getUniqueId(), loc, pendingGameModes.get(p.getUniqueId()));
+                    messages.send(p, "duel.return-failed-pending");
+                }
             }
         }, 5L);
     }
@@ -172,6 +324,19 @@ public class DuelManager {
         }
         if (raidPvP.isNewbie(target)) {
             return messages.get("duel.target-newbie", "target", target.getName());
+        }
+        // 戰鬥中不能邀請/被邀請,避免用決鬥傳送逃離戰鬥(RaidPvP 不在時 fail-open)
+        if (raidPvP.isInCombat(from)) {
+            return messages.get("duel.self-in-combat");
+        }
+        if (raidPvP.isInCombat(target)) {
+            return messages.get("duel.target-in-combat", "target", target.getName());
+        }
+        if (from.isDead()) {
+            return messages.get("duel.self-dead");
+        }
+        if (target.isDead()) {
+            return messages.get("duel.target-dead", "target", target.getName());
         }
         if (invites.containsKey(target.getUniqueId())) {
             return messages.get("duel.target-has-pending-invite", "target", target.getName());
@@ -251,18 +416,42 @@ public class DuelManager {
         if (raidPvP.isNewbie(from)) {
             return messages.get("duel.inviter-newbie", "target", from.getName());
         }
+        // 接受當下再查一次戰鬥狀態:邀請送出後才進入戰鬥也不能靠接受傳送逃跑
+        if (raidPvP.isInCombat(target)) {
+            return messages.get("duel.self-in-combat");
+        }
+        if (raidPvP.isInCombat(from)) {
+            return messages.get("duel.inviter-in-combat", "target", from.getName());
+        }
+        if (target.isDead()) {
+            return messages.get("duel.self-dead");
+        }
+        if (from.isDead()) {
+            return messages.get("duel.target-dead", "target", from.getName());
+        }
         if (isInDuel(from.getUniqueId()) || isInDuel(target.getUniqueId())) {
             return messages.get("duel.already-in-duel");
         }
 
+        // startDuel 失敗(傳送失敗中止)時已通知雙方,不再回傳錯誤避免重複訊息
         startDuel(from, target, arena);
         return null;
     }
 
     // ---------------- 決鬥流程 ----------------
 
-    private void startDuel(Player p1, Player p2, Arena arena) {
+    private boolean startDuel(Player p1, Player p2, Arena arena) {
+        Location spawn1 = arena.getSpawn1();
+        Location spawn2 = arena.getSpawn2();
+        if (spawn1 == null || spawn2 == null) {
+            messages.send(p1, "duel.start-failed");
+            messages.send(p2, "duel.start-failed");
+            return false;
+        }
+
         Duel duel = new Duel(arena, p1, p2, p1.getLocation().clone(), p2.getLocation().clone());
+        FightSnapshot snap1 = FightSnapshot.of(p1);
+        FightSnapshot snap2 = FightSnapshot.of(p2);
         activeByArena.put(arena.getName().toLowerCase(), duel);
         byPlayer.put(p1.getUniqueId(), duel);
         byPlayer.put(p2.getUniqueId(), duel);
@@ -274,14 +463,37 @@ public class DuelManager {
         clearEnderPearls(p1);
         clearEnderPearls(p2);
 
-        p1.teleport(arena.getSpawn1());
-        p2.teleport(arena.getSpawn2());
+        boolean moved1 = teleportInternal(p1, spawn1);
+        boolean moved2 = moved1 && teleportInternal(p2, spawn2);
+        if (!moved1 || !moved2) {
+            // 任一方傳送失敗就中止整場:先解除決鬥登記(邊界/模式鎖定隨之解除),
+            // 再把已進場的人傳回原位置,並回滾模式/血量/飢餓/藥水等 reset 內容。
+            plugin.getLogger().warning("決鬥開始傳送失敗(" + p1.getName() + "=" + moved1
+                    + ", " + p2.getName() + "=" + moved2 + "),中止決鬥並回滾。");
+            activeByArena.remove(arena.getName().toLowerCase(), duel);
+            byPlayer.remove(p1.getUniqueId(), duel);
+            byPlayer.remove(p2.getUniqueId(), duel);
+            raidPvP.setKillOnly(p1, false);
+            raidPvP.setKillOnly(p2, false);
+            if (moved1 && !teleportInternal(p1, duel.getReturnLoc(p1.getUniqueId()))) {
+                // 連傳回都失敗:保留 pending return,下次上線/重生再傳回
+                addPendingReturn(p1.getUniqueId(), duel.getReturnLoc(p1.getUniqueId()),
+                        duel.getOriginalGameMode(p1.getUniqueId()));
+                messages.send(p1, "duel.return-failed-pending");
+            }
+            snap1.restore(p1, duel.getOriginalGameMode(p1.getUniqueId()));
+            snap2.restore(p2, duel.getOriginalGameMode(p2.getUniqueId()));
+            messages.send(p1, "duel.start-failed");
+            messages.send(p2, "duel.start-failed");
+            return false;
+        }
         resyncSpeed(p1);
         resyncSpeed(p2);
 
         String typeName = typeName(arena.getType());
         messages.send(p1, "duel.start", "opponent", p2.getName(), "type", typeName);
         messages.send(p2, "duel.start", "opponent", p1.getName(), "type", typeName);
+        return true;
     }
 
     /** Geyser 換世界後 Bedrock 速度同步 bug 的 workaround:傳送後重設 walk speed 強制重新同步。 */
@@ -294,13 +506,31 @@ public class DuelManager {
         }, 2L);
     }
 
+    /**
+     * 決鬥開始前統一狀態,避免創造/旁觀無敵、殘血/滿飢餓差、飛行或載具帶進場:
+     * 強制 SURVIVAL(原模式記在 Duel,結束傳回時還原)、下車/清乘客、關滑翔與飛行、
+     * 血量補滿、吸收清零、飢餓/飽和統一、清藥水/火焰/摔落距離/動量。
+     */
     private void resetForFight(Player p) {
-        if (p.getGameMode() == GameMode.SPECTATOR || p.getGameMode() == GameMode.CREATIVE) {
-            // 不強制動旁觀/創造模式玩家的模式,避免干擾伺服器其他設計
+        if (p.isInsideVehicle()) {
+            p.leaveVehicle();
         }
+        p.eject();
+        p.setGliding(false);
+        p.setFlying(false);
+        p.setGameMode(GameMode.SURVIVAL);
+        p.setAllowFlight(false);
         for (PotionEffect effect : p.getActivePotionEffects()) {
             p.removePotionEffect(effect.getType());
         }
+        p.setAbsorptionAmount(0.0);
+        p.setHealth(maxHealth(p));
+        p.setFoodLevel(20);
+        p.setSaturation(20.0f);
+        p.setExhaustion(0.0f);
+        p.setFireTicks(0);
+        p.setFallDistance(0.0f);
+        p.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
     }
 
     /** 清除該玩家所有還在飛行中(尚未觸發傳送)的終界珍珠,不退還。 */
@@ -365,15 +595,15 @@ public class DuelManager {
         }
         if (duel.getState() == DuelState.ACTIVE) {
             UUID winnerUuid = duel.getOpponent(uuid);
-            // 先記下要傳回的位置,下次上線(或重生)時傳回去
-            addPendingReturn(uuid, duel.getReturnLoc(uuid));
+            // 先記下要傳回的位置與原遊戲模式,下次上線(或重生)時傳回去並還原
+            addPendingReturn(uuid, duel.getReturnLoc(uuid), duel.getOriginalGameMode(uuid));
             // 先結算(狀態變 CLEANUP),之後的死亡事件就不會重複判定
             endFight(duel, winnerUuid, uuid, true);
-            // 戰鬥中退出視同死亡
+            // 決鬥中退出直接死亡,不留 NPC(既有規則)
             p.setHealth(0.0);
         } else if (uuid.equals(duel.getWinner())) {
-            // 贏家在整理階段離線,直接結束整理,下次上線傳回原位置
-            addPendingReturn(uuid, duel.getReturnLoc(uuid));
+            // 贏家在整理階段離線,直接結束整理,下次上線傳回原位置並還原原遊戲模式
+            addPendingReturn(uuid, duel.getReturnLoc(uuid), duel.getOriginalGameMode(uuid));
             finishCleanup(duel, true);
         }
     }
@@ -389,18 +619,24 @@ public class DuelManager {
         Player winner = Bukkit.getPlayer(winnerUuid);
         Player loser = Bukkit.getPlayer(loserUuid);
 
+        // 清掉雙方還在飛的珍珠,避免決鬥結束後被珍珠拉回場地/場外
+        if (winner != null) clearEnderPearls(winner);
+        if (loser != null) clearEnderPearls(loser);
+
         if (!loserOffline && loser != null) {
             Location back = duel.getReturnLoc(loserUuid);
-            if (back != null) {
-                if (loser.isDead()) {
-                    // 已死亡:改成重生時傳回原位置
-                    addPendingReturn(loserUuid, back);
-                } else {
-                    loser.teleport(back);
-                    resyncSpeed(loser);
-                }
+            if (back != null && loser.isDead()) {
+                // 已死亡:改成重生時傳回原位置並還原原遊戲模式
+                addPendingReturn(loserUuid, back, duel.getOriginalGameMode(loserUuid));
+            } else {
+                // 傳送失敗會保留 pending return,不假裝已離場
+                returnPlayer(loser, back, duel.getOriginalGameMode(loserUuid));
             }
             messages.send(loser, "duel.lost");
+        } else if (!loserOffline && loser == null) {
+            // 輸家不在線上(非離線棄權路徑):保留 pending,下次上線傳回
+            addPendingReturn(loserUuid, duel.getReturnLoc(loserUuid),
+                    duel.getOriginalGameMode(loserUuid));
         }
 
         int seconds = cleanupSeconds();
@@ -467,12 +703,15 @@ public class DuelManager {
         if (!winnerAlreadyOffline) {
             Player winner = Bukkit.getPlayer(duel.getWinner());
             if (winner != null) {
-                Location back = duel.getReturnLoc(duel.getWinner());
-                if (back != null) {
-                    winner.teleport(back);
-                    resyncSpeed(winner);
-                }
+                clearEnderPearls(winner);
+                // 傳送失敗會保留 pending return(含原遊戲模式),不假裝已離場
+                returnPlayer(winner, duel.getReturnLoc(duel.getWinner()),
+                        duel.getOriginalGameMode(duel.getWinner()));
                 messages.send(winner, "duel.cleanup-finished");
+            } else if (duel.getWinner() != null) {
+                // 贏家不在線上:保留 pending,下次上線傳回並還原原遊戲模式
+                addPendingReturn(duel.getWinner(), duel.getReturnLoc(duel.getWinner()),
+                        duel.getOriginalGameMode(duel.getWinner()));
             }
         }
     }
